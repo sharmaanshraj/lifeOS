@@ -1,0 +1,6 @@
+{
+  "name": "LIFEOS",
+  "description": "One AI. Your Entire Life. Organized. Agentic AI Personal Productivity Platform powered by NIA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

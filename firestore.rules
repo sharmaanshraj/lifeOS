@@ -1,0 +1,311 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'dailyFocusGoalMinutes', 'preferredStartHour', 'themeAccent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'dailyFocusGoalMinutes', 'preferredStartHour', 'themeAccent', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.dailyFocusGoalMinutes is number && data.dailyFocusGoalMinutes >= 15 && data.dailyFocusGoalMinutes <= 960
+        && data.preferredStartHour is number && data.preferredStartHour >= 4 && data.preferredStartHour <= 14
+        && data.themeAccent in ['indigo', 'violet', 'blue']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId, taskId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'description', 'priority', 'status', 'category', 'dueDate', 'estimatedMinutes', 'createdByAgent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'description', 'priority', 'status', 'category', 'dueDate', 'estimatedMinutes', 'createdByAgent', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == taskId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.description is string && data.description.size() <= 1000
+        && data.priority in ['high', 'medium', 'low']
+        && data.status in ['pending', 'in_progress', 'completed']
+        && data.category in ['work', 'study', 'personal', 'health']
+        && data.dueDate is string && data.dueDate.size() <= 40
+        && data.estimatedMinutes is number && data.estimatedMinutes >= 0 && data.estimatedMinutes <= 1440
+        && data.createdByAgent in ['user', 'task_agent', 'schedule_agent', 'study_agent']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudyPlan(data, userId, planId) {
+      return data.keys().hasAll(['id', 'userId', 'subject', 'topic', 'targetDate', 'hoursPerWeek', 'progressPercent', 'status', 'modules', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'subject', 'topic', 'targetDate', 'hoursPerWeek', 'progressPercent', 'status', 'modules', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == planId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 140
+        && data.topic is string && data.topic.size() <= 240
+        && data.targetDate is string && data.targetDate.size() <= 40
+        && data.hoursPerWeek is number && data.hoursPerWeek >= 1 && data.hoursPerWeek <= 100
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.status in ['active', 'completed', 'paused']
+        && data.modules is list && data.modules.size() <= 20
+        && (data.modules.size() == 0 || (
+          data.modules[0] is map
+          && data.modules[0].keys().hasAll(['id', 'title', 'completed', 'estimatedMinutes'])
+          && data.modules[0].keys().hasOnly(['id', 'title', 'completed', 'estimatedMinutes'])
+          && data.modules[0].id is string && data.modules[0].id.size() <= 128
+          && data.modules[0].title is string && data.modules[0].title.size() >= 1 && data.modules[0].title.size() <= 160
+          && data.modules[0].completed is bool
+          && data.modules[0].estimatedMinutes is number && data.modules[0].estimatedMinutes >= 5 && data.modules[0].estimatedMinutes <= 600
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleBlock(data, userId, blockId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'date', 'startTime', 'endTime', 'category', 'priority', 'completed', 'linkedTaskId', 'createdByAgent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'date', 'startTime', 'endTime', 'category', 'priority', 'completed', 'linkedTaskId', 'createdByAgent', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == blockId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.date is string && data.date.size() >= 8 && data.date.size() <= 20
+        && data.startTime is string && data.startTime.size() >= 4 && data.startTime.size() <= 10
+        && data.endTime is string && data.endTime.size() >= 4 && data.endTime.size() <= 10
+        && data.category in ['deep_work', 'study', 'meeting', 'wellness', 'break']
+        && data.priority in ['high', 'medium', 'low']
+        && data.completed is bool
+        && data.linkedTaskId is string && data.linkedTaskId.size() <= 128
+        && data.createdByAgent in ['user', 'schedule_agent', 'study_agent']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGoal(data, userId, goalId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'category', 'targetValue', 'currentValue', 'unit', 'deadline', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'category', 'targetValue', 'currentValue', 'unit', 'deadline', 'status', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == goalId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.category in ['career', 'learning', 'health', 'personal']
+        && data.targetValue is number && data.targetValue >= 1 && data.targetValue <= 100000
+        && data.currentValue is number && data.currentValue >= 0 && data.currentValue <= 100000
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 40
+        && data.deadline is string && data.deadline.size() <= 40
+        && data.status in ['active', 'achieved']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHabit(data, userId, habitId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'frequency', 'streak', 'bestStreak', 'completedDates', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'title', 'frequency', 'streak', 'bestStreak', 'completedDates', 'category', 'createdAt', 'updatedAt'])
+        && data.id is string && data.id == habitId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.frequency in ['daily', 'weekdays', 'weekly']
+        && data.streak is number && data.streak >= 0 && data.streak <= 10000
+        && data.bestStreak is number && data.bestStreak >= 0 && data.bestStreak <= 10000
+        && data.completedDates is list && data.completedDates.size() <= 90
+        && (data.completedDates.size() == 0 || (data.completedDates[0] is string && data.completedDates[0].size() <= 20))
+        && data.category in ['mindfulness', 'fitness', 'learning', 'productivity']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentLog(data, userId, logId) {
+      return data.keys().hasAll(['id', 'userId', 'agentName', 'action', 'summary', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'agentName', 'action', 'summary', 'status', 'createdAt'])
+        && data.id is string && data.id == logId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.agentName in ['NIA', 'Task Agent', 'Study Agent', 'Schedule Agent', 'Goal & Habit Agent']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 140
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
+        && data.status in ['completed', 'delegated', 'failed']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId, msgId) {
+      return data.keys().hasAll(['id', 'userId', 'role', 'content', 'delegatedAgents', 'createdAt'])
+        && data.keys().hasOnly(['id', 'userId', 'role', 'content', 'delegatedAgents', 'createdAt'])
+        && data.id is string && data.id == msgId && isValidId(data.id)
+        && data.userId is string && data.userId == userId && isValidId(data.userId)
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 8000
+        && data.delegatedAgents is list && data.delegatedAgents.size() <= 10
+        && (data.delegatedAgents.size() == 0 || (data.delegatedAgents[0] is string && data.delegatedAgents[0].size() <= 60))
+        && data.createdAt is timestamp;
+    }
+
+    // User Profile Document (PII strictly isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'dailyFocusGoalMinutes', 'preferredStartHour', 'themeAccent', 'updatedAt']);
+      allow delete: if false;
+
+      // Tasks Subcollection
+      match /tasks/{taskId} {
+        allow get: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(taskId) && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(taskId) && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdByAgent == existing().createdByAgent
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'priority', 'status', 'category', 'dueDate', 'estimatedMinutes', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+      }
+
+      // Study Plans Subcollection
+      match /studyPlans/{planId} {
+        allow get: if isValidId(userId) && isValidId(planId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(planId) && isOwner(userId)
+          && isValidStudyPlan(incoming(), userId, planId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(planId) && isOwner(userId)
+          && isValidStudyPlan(incoming(), userId, planId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['modules', 'progressPercent', 'status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'topic', 'targetDate', 'hoursPerWeek', 'modules', 'progressPercent', 'status', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(planId) && isOwner(userId);
+      }
+
+      // Schedule Blocks Subcollection
+      match /scheduleBlocks/{blockId} {
+        allow get: if isValidId(userId) && isValidId(blockId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(blockId) && isOwner(userId)
+          && isValidScheduleBlock(incoming(), userId, blockId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(blockId) && isOwner(userId)
+          && isValidScheduleBlock(incoming(), userId, blockId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdByAgent == existing().createdByAgent
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'date', 'startTime', 'endTime', 'category', 'priority', 'completed', 'linkedTaskId', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(blockId) && isOwner(userId);
+      }
+
+      // Goals Subcollection
+      match /goals/{goalId} {
+        allow get: if isValidId(userId) && isValidId(goalId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(goalId) && isOwner(userId)
+          && isValidGoal(incoming(), userId, goalId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(goalId) && isOwner(userId)
+          && isValidGoal(incoming(), userId, goalId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentValue', 'status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'targetValue', 'currentValue', 'unit', 'deadline', 'status', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(goalId) && isOwner(userId);
+      }
+
+      // Habits Subcollection
+      match /habits/{habitId} {
+        allow get: if isValidId(userId) && isValidId(habitId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(habitId) && isOwner(userId)
+          && isValidHabit(incoming(), userId, habitId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(habitId) && isOwner(userId)
+          && isValidHabit(incoming(), userId, habitId)
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['completedDates', 'streak', 'bestStreak', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'frequency', 'category', 'completedDates', 'streak', 'bestStreak', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(habitId) && isOwner(userId);
+      }
+
+      // Agent Activity Logs Subcollection
+      match /agentLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(logId) && isOwner(userId)
+          && isValidAgentLog(incoming(), userId, logId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+      }
+
+      // Chat Messages Subcollection
+      match /chatMessages/{msgId} {
+        allow get: if isValidId(userId) && isValidId(msgId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && existing().userId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(msgId) && isOwner(userId)
+          && isValidChatMessage(incoming(), userId, msgId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(msgId) && isOwner(userId);
+      }
+    }
+  }
+}
