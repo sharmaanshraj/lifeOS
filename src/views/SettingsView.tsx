@@ -225,8 +225,8 @@ export function SettingsView() {
           </div>
           <div className="rounded-xl bg-white/[0.03] border border-white/[0.07] p-4 space-y-1">
             <p className="text-slate-400">Server-Side Gemini AI ({health.model})</p>
-            <p className={health.geminiConfigured ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-              {health.geminiConfigured ? 'Configured on Server' : 'Missing GEMINI_API_KEY Secret'}
+            <p className={health.geminiConfigured ? 'text-emerald-400 font-semibold' : 'text-indigo-300 font-semibold'}>
+              {health.geminiConfigured ? 'Configured on Server' : 'Demo Mode Active (Local Agent Routing)'}
             </p>
           </div>
         </div>

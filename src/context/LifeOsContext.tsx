@@ -30,6 +30,8 @@ import {
   loadDemoState,
   saveDemoState,
 } from '../lib/demoData';
+import { checkApiHealthWithRetry, safeFetchJson } from '../lib/apiClient';
+import { runNiaDemoEngine } from '../lib/niaDemoEngine';
 import type {
   AgentExecutionStep,
   AgentLogItem,
@@ -170,6 +172,8 @@ interface LifeOsContextValue {
 
   // NIA AI Agent Pipeline
   niaBusy: boolean;
+  niaEngineMode: 'gemini' | 'demo';
+  niaStatusBanner: { tone: 'info' | 'success' | 'error'; text: string } | null;
   niaLiveSteps: AgentExecutionStep[];
   sendNiaPrompt: (prompt: string) => Promise<{ ok: boolean; error?: string }>;
   clearChatHistory: () => Promise<void>;
@@ -239,6 +243,11 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
 
   // NIA state
   const [niaBusy, setNiaBusy] = useState(false);
+  const [niaEngineMode, setNiaEngineMode] = useState<'gemini' | 'demo'>('gemini');
+  const [niaStatusBanner, setNiaStatusBanner] = useState<{
+    tone: 'info' | 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [niaLiveSteps, setNiaLiveSteps] = useState<AgentExecutionStep[]>([]);
 
   // Persist demo changes to localStorage
@@ -248,23 +257,23 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [demoState, mode]);
 
-  // Check server Gemini health & Firestore connectivity on boot
+  // Check server Gemini health & Firestore connectivity on boot without blind .json()
   useEffect(() => {
     let cancelled = false;
     async function verifyServices() {
       const [fbCheck, apiCheck] = await Promise.all([
         testFirestoreConnection(),
-        fetch('/api/health')
-          .then((r) => (r.ok ? r.json() : { geminiConfigured: false, model: 'gemini-4-hydrogen' }))
-          .catch(() => ({ geminiConfigured: false, model: 'gemini-4-hydrogen' })),
+        checkApiHealthWithRetry(),
       ]);
       if (!cancelled) {
+        const geminiOk = Boolean(apiCheck.ok && apiCheck.data?.geminiConfigured);
         setHealth({
           checked: true,
-          geminiConfigured: Boolean(apiCheck.geminiConfigured),
+          geminiConfigured: geminiOk,
           firestoreReachable: fbCheck.ok,
-          model: String(apiCheck.model || 'gemini-4-hydrogen'),
+          model: String(apiCheck.data?.model || 'gemini-4-hydrogen'),
         });
+        setNiaEngineMode(geminiOk ? 'gemini' : 'demo');
       }
     }
     verifyServices();
@@ -1252,19 +1261,26 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
-  // Send prompt to NIA server endpoint -> run real tools -> persist to Firestore/Demo
+  // Send prompt to NIA server endpoint -> safe JSON check -> Demo Mode fallback if needed -> persist real mutations
   const sendNiaPrompt = useCallback(
     async (prompt: string): Promise<{ ok: boolean; error?: string }> => {
       const trimmed = prompt.trim();
-      if (!trimmed || niaBusy) return { ok: false, error: 'Prompt cannot be empty.' };
+      if (!trimmed) {
+        setNiaStatusBanner({ tone: 'error', text: 'Please enter a message for NIA.' });
+        return { ok: false, error: 'Prompt cannot be empty.' };
+      }
+      if (niaBusy) {
+        return { ok: false, error: 'NIA is already processing a request.' };
+      }
 
       setNiaBusy(true);
       setGlobalError(null);
+      setNiaStatusBanner({ tone: 'info', text: 'NIA is analyzing your request and routing to specialized agents...' });
       setNiaLiveSteps([
         {
           agentName: 'NIA',
           action: 'Analyzing intent & workspace state',
-          summary: 'Routing request to specialized LIFEOS agents via Gemini...',
+          summary: 'Evaluating prompt and selecting specialized LIFEOS agents...',
           status: 'delegated',
         },
       ]);
@@ -1272,117 +1288,190 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
       try {
         await persistChatMessage('user', trimmed, []);
 
-        const response = await fetch('/api/nia/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: trimmed,
-            history: chatMessages.slice(-8).map((m) => ({ role: m.role, content: m.content })),
-            context: {
-              todayDate: getTodayISO(),
-              userName: preferences.displayName,
-              tasks: tasks.map((t) => ({
-                id: t.id,
-                title: t.title,
-                priority: t.priority,
-                status: t.status,
-                category: t.category,
-                dueDate: t.dueDate,
-                estimatedMinutes: t.estimatedMinutes,
-              })),
-              studyPlans: studyPlans.map((p) => ({
-                id: p.id,
-                subject: p.subject,
-                topic: p.topic,
-                targetDate: p.targetDate,
-                hoursPerWeek: p.hoursPerWeek,
-                progressPercent: p.progressPercent,
-                modules: p.modules,
-              })),
-              scheduleBlocks: scheduleBlocks.map((b) => ({
-                id: b.id,
-                title: b.title,
-                date: b.date,
-                startTime: b.startTime,
-                endTime: b.endTime,
-                category: b.category,
-                completed: b.completed,
-              })),
-              goals: goals.map((g) => ({
-                id: g.id,
-                title: g.title,
-                category: g.category,
-                currentValue: g.currentValue,
-                targetValue: g.targetValue,
-                unit: g.unit,
-                status: g.status,
-              })),
-              habits: habits.map((h) => ({
-                id: h.id,
-                title: h.title,
-                frequency: h.frequency,
-                streak: h.streak,
-                completedDates: h.completedDates,
-              })),
-            },
-          }),
-        });
+        let niaPayload: NiaChatResponse | null = null;
+        let usedDemoFallback = health.checked && !health.geminiConfigured;
+        let fallbackReason = usedDemoFallback
+          ? 'Gemini API key is not configured on the server.'
+          : '';
 
-        const data = (await response.json()) as Partial<NiaChatResponse> & {
-          error?: string;
-          message?: string;
-        };
+        if (!usedDemoFallback) {
+          const apiRes = await safeFetchJson<
+            NiaChatResponse & { fallbackSuggested?: boolean }
+          >('/api/nia/chat', {
+            method: 'POST',
+            body: JSON.stringify({
+              message: trimmed,
+              history: chatMessages.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+              context: {
+                todayDate: getTodayISO(),
+                userName: preferences.displayName,
+                tasks: tasks.map((t) => ({
+                  id: t.id,
+                  title: t.title,
+                  priority: t.priority,
+                  status: t.status,
+                  category: t.category,
+                  dueDate: t.dueDate,
+                  estimatedMinutes: t.estimatedMinutes,
+                })),
+                studyPlans: studyPlans.map((p) => ({
+                  id: p.id,
+                  subject: p.subject,
+                  topic: p.topic,
+                  targetDate: p.targetDate,
+                  hoursPerWeek: p.hoursPerWeek,
+                  progressPercent: p.progressPercent,
+                  modules: p.modules,
+                })),
+                scheduleBlocks: scheduleBlocks.map((b) => ({
+                  id: b.id,
+                  title: b.title,
+                  date: b.date,
+                  startTime: b.startTime,
+                  endTime: b.endTime,
+                  category: b.category,
+                  completed: b.completed,
+                })),
+                goals: goals.map((g) => ({
+                  id: g.id,
+                  title: g.title,
+                  category: g.category,
+                  currentValue: g.currentValue,
+                  targetValue: g.targetValue,
+                  unit: g.unit,
+                  status: g.status,
+                })),
+                habits: habits.map((h) => ({
+                  id: h.id,
+                  title: h.title,
+                  frequency: h.frequency,
+                  streak: h.streak,
+                  completedDates: h.completedDates,
+                })),
+              },
+            }),
+          });
 
-        if (!response.ok) {
-          const errorMessage =
-            data.message || 'NIA could not complete the request because the Gemini service returned an error.';
-          setNiaLiveSteps([
-            {
-              agentName: 'NIA',
-              action: 'Request failed',
-              summary: errorMessage,
-              status: 'failed',
-            },
-          ]);
-          await persistChatMessage('assistant', `Error: ${errorMessage}`, ['NIA']);
-          await logAgentActivity('NIA', 'Assistant error', errorMessage, 'failed');
-          setGlobalError(errorMessage);
-          return { ok: false, error: errorMessage };
+          if (apiRes.ok && apiRes.data) {
+            niaPayload = apiRes.data;
+            setNiaEngineMode('gemini');
+          } else {
+            const shouldFallback =
+              apiRes.isNonJson ||
+              apiRes.status === 503 ||
+              apiRes.status === 403 ||
+              apiRes.errorCode === 'GEMINI_NOT_CONFIGURED' ||
+              apiRes.errorCode === 'GEMINI_TEMPORARILY_UNAVAILABLE' ||
+              Boolean(apiRes.data?.fallbackSuggested);
+
+            if (!shouldFallback) {
+              const errorMessage =
+                apiRes.errorMessage || 'NIA could not process your request.';
+              setNiaLiveSteps([
+                {
+                  agentName: 'NIA',
+                  action: 'Request failed',
+                  summary: errorMessage,
+                  status: 'failed',
+                },
+              ]);
+              setNiaStatusBanner({ tone: 'error', text: errorMessage });
+              await persistChatMessage('assistant', `Error: ${errorMessage}`, ['NIA']);
+              await logAgentActivity('NIA', 'Assistant error', errorMessage, 'failed');
+              setGlobalError(errorMessage);
+              return { ok: false, error: errorMessage };
+            }
+
+            usedDemoFallback = true;
+            fallbackReason =
+              apiRes.errorMessage || 'Gemini endpoint returned an unavailable or non-JSON response.';
+          }
         }
 
-        const steps = Array.isArray(data.agentSteps) ? data.agentSteps : [];
-        const actions = Array.isArray(data.actions) ? data.actions : [];
-        const delegatedAgents = Array.isArray(data.delegatedAgents) ? data.delegatedAgents : ['NIA'];
-
-        if (steps.length > 0) {
-          setNiaLiveSteps(steps);
+        if (usedDemoFallback || !niaPayload) {
+          setNiaEngineMode('demo');
+          const today = getTodayISO();
+          const tPts =
+            tasks.length > 0
+              ? Math.round((tasks.filter((t) => t.status === 'completed').length / tasks.length) * 40)
+              : 0;
+          const hPts =
+            habits.length > 0
+              ? Math.round(
+                  (habits.filter((h) => h.completedDates.includes(today)).length / habits.length) * 30
+                )
+              : 0;
+          const tBlocks = scheduleBlocks.filter((b) => b.date === today);
+          const sPts =
+            tBlocks.length > 0
+              ? Math.round((tBlocks.filter((b) => b.completed).length / tBlocks.length) * 30)
+              : 0;
+          niaPayload = runNiaDemoEngine(trimmed, {
+            preferences,
+            tasks,
+            studyPlans,
+            scheduleBlocks,
+            goals,
+            habits,
+            productivityScore: Math.min(100, tPts + hPts + sPts),
+            scoreBreakdown: { tasksPoints: tPts, habitsPoints: hPts, schedulePoints: sPts },
+          });
         }
+
+        const steps = Array.isArray(niaPayload.agentSteps) ? niaPayload.agentSteps : [];
+        const actions = Array.isArray(niaPayload.actions) ? niaPayload.actions : [];
+        const delegatedAgents = Array.isArray(niaPayload.delegatedAgents)
+          ? niaPayload.delegatedAgents
+          : (['NIA'] as AgentName[]);
 
         if (actions.length > 0) {
+          setNiaLiveSteps(
+            steps.map((s) => ({
+              ...s,
+              status: 'delegated',
+            }))
+          );
           const savedSteps = await applyAgentMutations(actions);
-          setNiaLiveSteps(savedSteps);
+          // Merge query/non-mutation steps with verified saved mutation steps
+          const nonMutationSteps = steps.filter(
+            (s) => !savedSteps.some((sv) => sv.agentName === s.agentName && sv.summary === s.summary)
+          );
+          setNiaLiveSteps([...nonMutationSteps, ...savedSteps]);
         } else if (steps.length > 0) {
+          setNiaLiveSteps(steps);
           await logAgentActivity(
-            'NIA',
-            'Responded to query',
+            delegatedAgents.find((a) => a !== 'NIA') ?? 'NIA',
+            steps[0].action,
             steps.map((s) => s.summary).join(' · '),
             'completed'
           );
         }
 
-        const finalReply = data.reply || 'Completed.';
-        await persistChatMessage('assistant', finalReply, delegatedAgents);
+        const finalReply = niaPayload.reply || 'Completed.';
+        await persistChatMessage(
+          'assistant',
+          finalReply,
+          usedDemoFallback ? [...delegatedAgents, 'Demo Mode'] : delegatedAgents
+        );
+
+        setNiaStatusBanner({
+          tone: 'success',
+          text: usedDemoFallback
+            ? `Completed in Demo Mode (${fallbackReason ? `${fallbackReason} ` : ''}Executed locally via ${delegatedAgents.join(', ')}).`
+            : `Executed via Gemini (${delegatedAgents.join(', ')}).`,
+        });
         return { ok: true };
       } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : 'Network error communicating with NIA.';
+        const errorMessage = err instanceof Error ? err.message : 'Unexpected error communicating with NIA.';
         setNiaLiveSteps([
           {
             agentName: 'NIA',
-            action: 'Execution error',
+            action: 'Execution failed',
             summary: errorMessage,
             status: 'failed',
           },
         ]);
+        setNiaStatusBanner({ tone: 'error', text: errorMessage });
         await persistChatMessage('assistant', `Action did not complete: ${errorMessage}`, ['NIA']).catch(() => {});
         setGlobalError(errorMessage);
         return { ok: false, error: errorMessage };
@@ -1395,10 +1484,12 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
       chatMessages,
       goals,
       habits,
+      health.checked,
+      health.geminiConfigured,
       logAgentActivity,
       niaBusy,
       persistChatMessage,
-      preferences.displayName,
+      preferences,
       scheduleBlocks,
       studyPlans,
       tasks,
@@ -1510,6 +1601,8 @@ export function LifeOsProvider({ children }: { children: React.ReactNode }) {
     deleteHabit,
     updatePreferences,
     niaBusy,
+    niaEngineMode,
+    niaStatusBanner,
     niaLiveSteps,
     sendNiaPrompt,
     clearChatHistory,

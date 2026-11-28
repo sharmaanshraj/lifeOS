@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -11,7 +11,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 interface WorkspaceContext {
   todayDate: string;
@@ -85,7 +86,8 @@ interface AgentStep {
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const raw = process.env.GEMINI_API_KEY?.trim() || '';
+  const apiKey = raw.replace(/^["']|["']$/g, '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
@@ -101,6 +103,51 @@ function getGeminiClient(): GoogleGenAI | null {
 
 function makeActionId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function isTransientError(errMsg: string): boolean {
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted')
+  );
+}
+
+async function generateWithRetryAndFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: Content[];
+    systemInstruction: string;
+    tools?: Array<{ functionDeclarations: FunctionDeclaration[] }>;
+  }
+) {
+  const modelsToTry = [PRIMARY_MODEL, PRIMARY_MODEL, FALLBACK_MODEL];
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < modelsToTry.length; attempt++) {
+    const model = modelsToTry[attempt];
+    try {
+      return await ai.models.generateContent({
+        model,
+        contents: params.contents,
+        config: {
+          systemInstruction: params.systemInstruction,
+          ...(params.tools ? { tools: params.tools } : {}),
+        },
+      });
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!isTransientError(msg) || attempt === modelsToTry.length - 1) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 450 * (attempt + 1)));
+    }
+  }
+  throw lastError;
 }
 
 const agentTools: FunctionDeclaration[] = [
@@ -540,7 +587,6 @@ function executeToolCall(
     };
   }
 
-  // delegate_analytics_insights
   const totalTasks = context.tasks.length;
   const completedTasks = context.tasks.filter((t) => t.status === 'completed').length;
   const pendingHigh = context.tasks.filter((t) => t.status !== 'completed' && t.priority === 'high').length;
@@ -582,12 +628,18 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  // Force JSON content-type on all /api responses
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     const ai = getGeminiClient();
-    res.json({
+    res.status(200).json({
       status: 'ok',
       geminiConfigured: Boolean(ai),
-      model: MODEL_NAME,
+      model: PRIMARY_MODEL,
     });
   });
 
@@ -596,7 +648,8 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error: 'GEMINI_NOT_CONFIGURED',
-        message: 'Gemini API key is not configured in the server environment. Configure GEMINI_API_KEY in Settings > Secrets.',
+        fallbackSuggested: true,
+        message: 'Gemini API key is not configured on the server.',
       });
       return;
     }
@@ -608,7 +661,10 @@ async function startServer() {
     };
 
     if (!body || typeof body.message !== 'string' || !body.message.trim()) {
-      res.status(400).json({ error: 'INVALID_INPUT', message: 'A non-empty message string is required.' });
+      res.status(400).json({
+        error: 'INVALID_INPUT',
+        message: 'A non-empty message string is required.',
+      });
       return;
     }
 
@@ -671,20 +727,17 @@ CRITICAL RULES:
     try {
       let finalReply = '';
       for (let round = 0; round < 3; round++) {
-        const response = await ai.models.generateContent({
-          model: MODEL_NAME,
+        const response = await generateWithRetryAndFallback(ai, {
           contents,
-          config: {
-            systemInstruction,
-            tools: [{ functionDeclarations: agentTools }],
-          },
+          systemInstruction,
+          tools: [{ functionDeclarations: agentTools }],
         });
 
-        const candidateContent = response.candidates?.[0]?.content;
-        const functionCalls = response.functionCalls;
+        const candidateContent = response?.candidates?.[0]?.content;
+        const functionCalls = response?.functionCalls;
 
         if (!functionCalls || functionCalls.length === 0) {
-          finalReply = (response.text ?? '').trim();
+          finalReply = (response?.text ?? '').trim();
           break;
         }
 
@@ -719,15 +772,14 @@ CRITICAL RULES:
       }
 
       if (!finalReply) {
-        const fallbackSynthesis = await ai.models.generateContent({
-          model: MODEL_NAME,
+        const fallbackSynthesis = await generateWithRetryAndFallback(ai, {
           contents,
-          config: { systemInstruction },
+          systemInstruction,
         });
-        finalReply = (fallbackSynthesis.text ?? '').trim();
+        finalReply = (fallbackSynthesis?.text ?? '').trim();
       }
 
-      res.json({
+      res.status(200).json({
         reply: finalReply || 'Completed your request via the delegated LIFEOS agents.',
         delegatedAgents: Array.from(delegatedAgentSet),
         agentSteps: collectedSteps,
@@ -736,22 +788,45 @@ CRITICAL RULES:
     } catch (error: unknown) {
       const errMsg = error instanceof Error ? error.message : String(error);
       console.error('NIA Gemini API Error:', errMsg);
+      const transient = isTransientError(errMsg);
       const statusCode =
-        errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')
-          ? 429
-          : errMsg.includes('403') || errMsg.includes('PERMISSION_DENIED') || errMsg.includes('API_KEY_INVALID')
-            ? 403
+        errMsg.includes('403') || errMsg.includes('PERMISSION_DENIED') || errMsg.includes('API_KEY_INVALID')
+          ? 403
+          : transient
+            ? 503
             : 500;
       res.status(statusCode).json({
-        error: 'GEMINI_REQUEST_FAILED',
+        error: transient ? 'GEMINI_TEMPORARILY_UNAVAILABLE' : 'GEMINI_REQUEST_FAILED',
+        fallbackSuggested: transient || statusCode === 403,
         message:
           statusCode === 403
-            ? 'Gemini API rejected the configured key. Please verify GEMINI_API_KEY in Settings > Secrets.'
-            : statusCode === 429
-              ? 'Gemini API rate limit reached. Please try again in a moment.'
+            ? 'Gemini API rejected the configured key.'
+            : transient
+              ? 'Gemini model is experiencing high demand.'
               : `NIA encountered an error communicating with Gemini: ${errMsg}`,
       });
     }
+  });
+
+  // Explicit JSON 404 for unknown /api/* routes so HTML is never returned to API callers
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({
+      error: 'API_ROUTE_NOT_FOUND',
+      message: `API endpoint ${req.method} ${req.originalUrl} was not found.`,
+    });
+  });
+
+  // Consistent JSON error handler for malformed JSON bodies or Express middleware errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const status = (err as { status?: number })?.status === 400 ? 400 : 500;
+      res.status(status).json({
+        error: status === 400 ? 'INVALID_JSON_PAYLOAD' : 'INTERNAL_SERVER_ERROR',
+        message: err instanceof Error ? err.message : 'Unexpected server error.',
+      });
+      return;
+    }
+    next(err);
   });
 
   const isDev = process.env.NODE_ENV === 'development';

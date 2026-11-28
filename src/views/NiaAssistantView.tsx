@@ -5,8 +5,10 @@ import {
   CalendarClock,
   CheckCircle2,
   CheckSquare,
+  Info,
   Loader2,
   Send,
+  Sparkles,
   Target,
   Trash2,
 } from 'lucide-react';
@@ -39,6 +41,8 @@ export function NiaAssistantView() {
     sendNiaPrompt,
     clearChatHistory,
     niaBusy,
+    niaEngineMode,
+    niaStatusBanner,
     niaLiveSteps,
     health,
   } = useLifeOs();
@@ -63,6 +67,8 @@ export function NiaAssistantView() {
     await sendNiaPrompt(prompt);
   };
 
+  const isDemoEngine = !health.geminiConfigured || niaEngineMode === 'demo';
+
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 h-[calc(100vh-11rem)] min-h-[580px]">
       {/* Main Chat Column */}
@@ -77,9 +83,18 @@ export function NiaAssistantView() {
               className="w-10 h-10 rounded-xl object-cover border border-indigo-400/30 shrink-0"
             />
             <div className="min-w-0">
-              <h1 className="font-display text-base font-semibold text-white truncate">
-                NIA Central Assistant
-              </h1>
+              <div className="flex items-center gap-2.5">
+                <h1 className="font-display text-base font-semibold text-white truncate">
+                  NIA Central Assistant
+                </h1>
+                <span
+                  className={`text-[11px] font-medium whitespace-nowrap ${
+                    isDemoEngine ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {isDemoEngine ? '· Demo Mode' : '· Gemini AI'}
+                </span>
+              </div>
               <p className="text-xs text-slate-400 truncate">
                 Natural language intent routing across Task, Study, Schedule &amp; Goal agents
               </p>
@@ -97,16 +112,37 @@ export function NiaAssistantView() {
           </button>
         </div>
 
-        {/* Gemini Status Notice if missing */}
-        {health.checked && !health.geminiConfigured && (
-          <div className="mx-5 mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 flex items-start gap-3 text-xs text-rose-200">
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+        {/* Engine Mode & Execution Status Banner */}
+        {health.checked && isDemoEngine && (
+          <div className="mx-5 mt-4 rounded-xl border border-indigo-400/25 bg-indigo-500/[0.08] px-4 py-3 flex items-start gap-3 text-xs text-indigo-100">
+            <Sparkles className="w-4 h-4 text-indigo-300 shrink-0 mt-0.5" />
             <div>
-              <p className="font-semibold text-rose-100">Gemini API Key Not Configured</p>
-              <p className="mt-0.5 text-rose-200/80">
-                NIA requires <code className="font-mono">GEMINI_API_KEY</code> in the server environment (Settings &gt; Secrets). Requests will report an error rather than simulating responses.
+              <p className="font-semibold text-white">NIA Demo Mode Active</p>
+              <p className="mt-0.5 text-slate-300">
+                Running with local agent routing so you can create tasks, generate study plans, build daily schedules, view pending tasks, and analyze productivity data seamlessly.
               </p>
             </div>
+          </div>
+        )}
+
+        {niaStatusBanner && (
+          <div
+            className={`mx-5 mt-3 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-xs border ${
+              niaStatusBanner.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                : niaStatusBanner.tone === 'success'
+                  ? 'border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-200'
+                  : 'border-indigo-400/25 bg-indigo-500/10 text-indigo-200'
+            }`}
+          >
+            {niaStatusBanner.tone === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : niaStatusBanner.tone === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <Info className="w-4 h-4 text-indigo-300 shrink-0" />
+            )}
+            <span className="leading-snug">{niaStatusBanner.text}</span>
           </div>
         )}
 
@@ -144,7 +180,7 @@ export function NiaAssistantView() {
           {niaBusy && (
             <div className="flex items-center gap-2.5 text-xs text-indigo-300 px-1 py-2">
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>NIA is delegating and persisting agent actions...</span>
+              <span>NIA is delegating and saving agent actions...</span>
             </div>
           )}
           <div ref={endRef} />
